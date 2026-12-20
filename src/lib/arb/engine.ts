@@ -1,5 +1,7 @@
 import {
   createPublicClient,
+  decodeFunctionResult,
+  encodeFunctionData,
   getAddress,
   http,
   isAddress,
@@ -30,11 +32,9 @@ import {
 import type { HopJson, Opportunity, PrepareResult, ReceiptResult, RequoteResult, ScanResult } from "./types";
 
 const RPCS = [
-  "https://base-rpc.publicnode.com",
-  "https://mainnet.base.org",
-  "https://base.drpc.org",
   "https://base.gateway.tenderly.co",
-  "https://base.meowrpc.com",
+  "https://mainnet.base.org",
+  "https://base-rpc.publicnode.com",
 ];
 
 type VenueKind = 1 | 2 | 3 | 4 | 5;
@@ -168,11 +168,22 @@ const erc20Abi = [
 function makeClient(url: string) {
   return createPublicClient({
     chain: base,
-    transport: http(url, { timeout: 12_000, retryCount: 2, batch: false }),
+    transport: http(url, { timeout: 4_000, retryCount: 0, batch: false }),
   });
 }
 
 type Client = ReturnType<typeof makeClient>;
+
+const clients = new Map<string, Client>();
+let sticky = 0;
+
+function clientFor(url: string): Client {
+  const cached = clients.get(url);
+  if (cached) return cached;
+  const client = makeClient(url);
+  clients.set(url, client);
+  return client;
+}
 
 function errText(error: unknown): string {
   if (error && typeof error === "object") {
@@ -202,12 +213,14 @@ function isTransport(error: unknown): boolean {
 
 async function withClient<T>(fn: (client: Client, rpc: string) => Promise<T>): Promise<T> {
   let last: unknown;
-  for (const url of RPCS) {
-    const client = makeClient(url);
+  for (let n = 0; n < RPCS.length; n += 1) {
+    const index = (sticky + n) % RPCS.length;
+    const url = RPCS[index]!;
     const rpc = url.replace(/^https:\/\//, "");
     try {
-      await client.getBlockNumber();
-      return await fn(client, rpc);
+      const result = await fn(clientFor(url), rpc);
+      sticky = index;
+      return result;
     } catch (error) {
       last = error;
       if (!isTransport(error)) throw error;
@@ -301,6 +314,174 @@ async function quoteVenue(
   }
 }
 
+const MULTICALL3 = getAddress("0xcA11bde05977b3631167028862bE2a173976CA11");
+
+const multicallAbi = [
+  {
+    type: "function",
+    name: "aggregate3",
+    stateMutability: "payable",
+    inputs: [
+      {
+        name: "calls",
+        type: "tuple[]",
+        components: [
+          { name: "target", type: "address" },
+          { name: "allowFailure", type: "bool" },
+          { name: "callData", type: "bytes" },
+        ],
+      },
+    ],
+    outputs: [
+      {
+        name: "returnData",
+        type: "tuple[]",
+        components: [
+          { name: "success", type: "bool" },
+          { name: "returnData", type: "bytes" },
+        ],
+      },
+    ],
+  },
+] as const;
+
+type QuoteReq = { venue: Venue; tokenIn: Address; tokenOut: Address; amountIn: bigint };
+
+function encodeQuote(req: QuoteReq): { target: Address; callData: Hex } | null {
+  if ((req.venue.kind === 1 || req.venue.kind === 4) && req.venue.quoter && req.venue.fee != null) {
+    return {
+      target: req.venue.quoter,
+      callData: encodeFunctionData({
+        abi: v3QuoteAbi,
+        functionName: "quoteExactInputSingle",
+        args: [
+          {
+            tokenIn: req.tokenIn,
+            tokenOut: req.tokenOut,
+            amountIn: req.amountIn,
+            fee: req.venue.fee,
+            sqrtPriceLimitX96: 0n,
+          },
+        ],
+      }),
+    };
+  }
+  if (req.venue.kind === 5 && req.venue.quoter && req.venue.tickSpacing != null) {
+    return {
+      target: req.venue.quoter,
+      callData: encodeFunctionData({
+        abi: slipQuoteAbi,
+        functionName: "quoteExactInputSingle",
+        args: [
+          {
+            tokenIn: req.tokenIn,
+            tokenOut: req.tokenOut,
+            amountIn: req.amountIn,
+            tickSpacing: req.venue.tickSpacing,
+            sqrtPriceLimitX96: 0n,
+          },
+        ],
+      }),
+    };
+  }
+  if (req.venue.kind === 3 && req.venue.factory) {
+    return {
+      target: req.venue.router,
+      callData: encodeFunctionData({
+        abi: aeroQuoteAbi,
+        functionName: "getAmountsOut",
+        args: [
+          req.amountIn,
+          [{ from: req.tokenIn, to: req.tokenOut, stable: req.venue.stable ?? false, factory: req.venue.factory }],
+        ],
+      }),
+    };
+  }
+  if (req.venue.kind === 2) {
+    return {
+      target: req.venue.router,
+      callData: encodeFunctionData({
+        abi: v2QuoteAbi,
+        functionName: "getAmountsOut",
+        args: [req.amountIn, [req.tokenIn, req.tokenOut]],
+      }),
+    };
+  }
+  return null;
+}
+
+function decodeQuote(venue: Venue, data: Hex): bigint | null {
+  try {
+    if (venue.kind === 1 || venue.kind === 4) return amountOf(decodeFunctionResult({ abi: v3QuoteAbi, functionName: "quoteExactInputSingle", data }));
+    if (venue.kind === 5) return amountOf(decodeFunctionResult({ abi: slipQuoteAbi, functionName: "quoteExactInputSingle", data }));
+    if (venue.kind === 3) {
+      const amounts = decodeFunctionResult({ abi: aeroQuoteAbi, functionName: "getAmountsOut", data });
+      const out = amounts[amounts.length - 1] ?? 0n;
+      return out > 0n ? out : null;
+    }
+    const amounts = decodeFunctionResult({ abi: v2QuoteAbi, functionName: "getAmountsOut", data });
+    const out = amounts[amounts.length - 1] ?? 0n;
+    return out > 0n ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+async function quoteMany(client: Client, reqs: QuoteReq[], blockNumber: bigint): Promise<(bigint | null)[]> {
+  if (reqs.length === 0) return [];
+  const encoded = reqs.map(encodeQuote);
+  if (encoded.some((row) => row == null)) {
+    return pool(reqs, 8, (req) => quoteRetry(client, req.venue, req.tokenIn, req.tokenOut, req.amountIn, blockNumber));
+  }
+  try {
+    const parts: (bigint | null)[] = [];
+    for (let i = 0; i < reqs.length; i += 40) {
+      const slice = reqs.slice(i, i + 40);
+      const calls = slice.map((_, index) => {
+        const row = encoded[i + index]!;
+        return { target: row.target, allowFailure: true, callData: row.callData };
+      });
+      const data = encodeFunctionData({ abi: multicallAbi, functionName: "aggregate3", args: [calls] });
+      const raw = await client.call({ to: MULTICALL3, data, blockNumber });
+      if (!raw.data) throw new Error("empty multicall");
+      const decoded = decodeFunctionResult({ abi: multicallAbi, functionName: "aggregate3", data: raw.data });
+      parts.push(...decoded.map((row, index) => (row.success ? decodeQuote(slice[index]!.venue, row.returnData) : null)));
+    }
+    return parts;
+  } catch (error) {
+    if (isTransport(error)) throw error;
+    return pool(reqs, 8, (req) => quoteRetry(client, req.venue, req.tokenIn, req.tokenOut, req.amountIn, blockNumber));
+  }
+}
+
+async function quoteRoundTrips(
+  client: Client,
+  jobs: { buy: Venue; sell: Venue; amount: bigint; mid: Address }[],
+  blockNumber: bigint,
+): Promise<({ mid: bigint; back: bigint } | null)[]> {
+  const buys = await quoteMany(
+    client,
+    jobs.map((job) => ({ venue: job.buy, tokenIn: USDC, tokenOut: job.mid, amountIn: job.amount })),
+    blockNumber,
+  );
+  const sellReqs: QuoteReq[] = [];
+  const sellAt: number[] = [];
+  buys.forEach((mid, index) => {
+    if (!mid) return;
+    sellAt.push(index);
+    const job = jobs[index]!;
+    sellReqs.push({ venue: job.sell, tokenIn: job.mid, tokenOut: USDC, amountIn: mid });
+  });
+  const sells = await quoteMany(client, sellReqs, blockNumber);
+  const out: ({ mid: bigint; back: bigint } | null)[] = jobs.map(() => null);
+  sells.forEach((back, index) => {
+    const at = sellAt[index]!;
+    const mid = buys[at];
+    if (mid && back) out[at] = { mid, back };
+  });
+  return out;
+}
+
 async function quoteRetry(
   client: Client,
   venue: Venue,
@@ -358,17 +539,21 @@ function pickByPair(rows: Opportunity[]): Opportunity[] {
   }
   const picked: Opportunity[] = [];
   for (const list of byPair.values()) {
-    list.sort((a, b) => b.netUsd - a.netUsd);
-    picked.push(...list.slice(0, 2));
+    const byNet = [...list].sort((a, b) => b.netUsd - a.netUsd);
+    const largest = [...list].sort((a, b) => b.sizeUsd - a.sizeUsd || b.netUsd - a.netUsd)[0];
+    const keep = new Map<string, Opportunity>();
+    if (byNet[0]) keep.set(byNet[0].id, byNet[0]);
+    if (byNet[1]) keep.set(byNet[1].id, byNet[1]);
+    if (largest) keep.set(largest.id, largest);
+    picked.push(...keep.values());
   }
   return picked.sort((a, b) => b.netUsd - a.netUsd);
 }
 
 function sizeGrid(maxUsd: number): number[] {
-  const grid = [100, 500, 2500, 10000, 40000];
-  const picked = grid.filter((size) => size <= maxUsd);
-  if (picked.length === 0) return [Math.max(25, Math.floor(maxUsd))];
-  return picked.slice(0, 4);
+  const cap = Math.max(25, Math.floor(maxUsd));
+  const grid = [100, 500, 2500, 10000, cap];
+  return [...new Set(grid.filter((size) => size <= cap))].sort((a, b) => a - b);
 }
 
 const ALT_VENUE_IDS = new Set(["uni-500", "uni-3000", "cake-500", "slip-100", "slip-200", "aero-vol"]);
@@ -377,6 +562,15 @@ const ALT_MARKETS: { symbol: string; token: Address; decimals: number }[] = [
   { symbol: "cbBTC", token: getAddress("0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf"), decimals: 8 },
   { symbol: "AERO", token: getAddress("0x940181a94A35A4569E4529A3CDfB74e38FD98631"), decimals: 18 },
   { symbol: "VIRTUAL", token: getAddress("0x0b3e328455c4059EEb9e3f84b5543F74E24e7E1b"), decimals: 18 },
+  { symbol: "BRETT", token: getAddress("0x532f27101965dd16442E59d40670FaF5eBB142E4"), decimals: 18 },
+  { symbol: "AIXBT", token: getAddress("0x4F9Fd6Be4a90f2620860d680c0d4d5Fb53d1A825"), decimals: 18 },
+  { symbol: "VVV", token: getAddress("0xacfE6019Ed1A7Dc6f7B508C02d1b04ec88cC21bf"), decimals: 18 },
+  { symbol: "DEGEN", token: getAddress("0x4ed4E862860beD51a9570b96d89aF5E1B0Efefed"), decimals: 18 },
+  { symbol: "TOSHI", token: getAddress("0xAC1Bd2486aAf3B5C0fc3Fd868558b082a531B2B4"), decimals: 18 },
+  { symbol: "cbXRP", token: getAddress("0xcb585250f852C6c6bf90434AB21A00f02833a4af"), decimals: 6 },
+  { symbol: "SOL", token: getAddress("0x311935Cd80B76769bF2ecC9D8Ab7635b2139cf82"), decimals: 9 },
+  { symbol: "REI", token: getAddress("0x6B2504A03ca4D43d0D73776F6aD46dAb2F2a4cFD"), decimals: 18 },
+  { symbol: "DRB", token: getAddress("0x3ec2156D4c0A9CBdAB4a016633b7BcF6a8d68Ea2"), decimals: 18 },
 ];
 
 async function crossMarket(
@@ -391,7 +585,11 @@ async function crossMarket(
   premiumBps: bigint,
   blockNumber: bigint,
 ): Promise<Opportunity[]> {
-  const buySpots = await pool(venues, 3, (venue) => quoteRetry(client, venue, USDC, market.token, probeIn, blockNumber));
+  const buySpots = await quoteMany(
+    client,
+    venues.map((venue) => ({ venue, tokenIn: USDC, tokenOut: market.token, amountIn: probeIn })),
+    blockNumber,
+  );
   const rankedBuy = venues
     .map((venue, index) => ({ venue, out: buySpots[index] }))
     .filter((row): row is { venue: Venue; out: bigint } => row.out != null && row.out > 0n)
@@ -399,8 +597,10 @@ async function crossMarket(
     .slice(0, 2);
   if (rankedBuy.length < 2) return [];
   const sellProbe = rankedBuy[0]!.out;
-  const sellSpots = await pool(venues, 3, (venue) =>
-    quoteRetry(client, venue, market.token, USDC, sellProbe, blockNumber),
+  const sellSpots = await quoteMany(
+    client,
+    venues.map((venue) => ({ venue, tokenIn: market.token, tokenOut: USDC, amountIn: sellProbe })),
+    blockNumber,
   );
   const rankedSell = venues
     .map((venue, index) => ({ venue, out: sellSpots[index] }))
@@ -414,7 +614,14 @@ async function crossMarket(
       for (const size of sizes) jobs.push({ buy: buy.venue, sell: sell.venue, size });
     }
   }
-  const quoted = await pool(jobs, 3, async (job) => {
+  const legs = await quoteRoundTrips(
+    client,
+    jobs.map((job) => ({ buy: job.buy, sell: job.sell, amount: BigInt(job.size) * 1_000_000n, mid: market.token })),
+    blockNumber,
+  );
+  const quoted = jobs.map((job, index) => {
+    const leg = legs[index];
+    if (!leg) return null;
     const amount = BigInt(job.size) * 1_000_000n;
     let flashSource: "balancer" | "aave";
     let flashFee: bigint;
@@ -427,10 +634,8 @@ async function crossMarket(
     } else {
       return null;
     }
-    const midOut = await quoteRetry(client, job.buy, USDC, market.token, amount, blockNumber);
-    if (!midOut) return null;
-    const usdcBack = await quoteRetry(client, job.sell, market.token, USDC, midOut, blockNumber);
-    if (!usdcBack) return null;
+    const midOut = leg.mid;
+    const usdcBack = leg.back;
     const netToken = usdcBack - amount - flashFee;
     const netUsd = Number(netToken) / 1e6 - gasUsd;
     const keep = netToken > 0n ? (netToken * 90n) / 100n : 0n;
@@ -552,71 +757,74 @@ async function scanBody(
 ): Promise<ScanResult> {
   try {
     const block = await client.getBlockNumber();
-    const gasPrice = await client.getGasPrice();
-    const premium = await client.readContract({
-      address: AAVE_POOL,
-      abi: [
-        {
-          type: "function",
-          name: "FLASHLOAN_PREMIUM_TOTAL",
-          stateMutability: "view",
-          inputs: [],
-          outputs: [{ type: "uint128" }],
-        },
-      ] as const,
-      functionName: "FLASHLOAN_PREMIUM_TOTAL",
-    });
-    const balancerRaw = await client.readContract({
-      address: USDC,
-      abi: erc20Abi,
-      functionName: "balanceOf",
-      args: [BALANCER_VAULT],
-    });
-    const [aToken] = await client.readContract({
-      address: AAVE_DATA,
-      abi: [
-        {
-          type: "function",
-          name: "getReserveTokensAddresses",
-          stateMutability: "view",
-          inputs: [{ type: "address" }],
-          outputs: [{ type: "address" }, { type: "address" }, { type: "address" }],
-        },
-      ] as const,
-      functionName: "getReserveTokensAddresses",
-      args: [USDC],
-    });
+    const [gasPrice, premium, balancerRaw, reserve, l1] = await Promise.all([
+      client.getGasPrice(),
+      client.readContract({
+        address: AAVE_POOL,
+        abi: [
+          {
+            type: "function",
+            name: "FLASHLOAN_PREMIUM_TOTAL",
+            stateMutability: "view",
+            inputs: [],
+            outputs: [{ type: "uint128" }],
+          },
+        ] as const,
+        functionName: "FLASHLOAN_PREMIUM_TOTAL",
+      }),
+      client.readContract({
+        address: USDC,
+        abi: erc20Abi,
+        functionName: "balanceOf",
+        args: [BALANCER_VAULT],
+      }),
+      client.readContract({
+        address: AAVE_DATA,
+        abi: [
+          {
+            type: "function",
+            name: "getReserveTokensAddresses",
+            stateMutability: "view",
+            inputs: [{ type: "address" }],
+            outputs: [{ type: "address" }, { type: "address" }, { type: "address" }],
+          },
+        ] as const,
+        functionName: "getReserveTokensAddresses",
+        args: [USDC],
+      }),
+      client
+        .readContract({
+          address: GAS_ORACLE,
+          abi: [
+            {
+              type: "function",
+              name: "getL1Fee",
+              stateMutability: "view",
+              inputs: [{ type: "bytes" }],
+              outputs: [{ type: "uint256" }],
+            },
+          ] as const,
+          functionName: "getL1Fee",
+          args: [`0x${"ab".repeat(1400)}`],
+        })
+        .catch(() => 0n),
+    ]);
     const aaveRaw = await client.readContract({
       address: USDC,
       abi: erc20Abi,
       functionName: "balanceOf",
-      args: [aToken],
+      args: [reserve[0]],
     });
-    let l1 = 0n;
-    try {
-      l1 = await client.readContract({
-        address: GAS_ORACLE,
-        abi: [
-          {
-            type: "function",
-            name: "getL1Fee",
-            stateMutability: "view",
-            inputs: [{ type: "bytes" }],
-            outputs: [{ type: "uint256" }],
-          },
-        ] as const,
-        functionName: "getL1Fee",
-        args: [`0x${"ab".repeat(1400)}`],
-      });
-    } catch {
-      l1 = 0n;
-    }
 
     const probeUsd = Math.min(500, Math.max(50, maxSizeUsd));
     const probeIn = BigInt(probeUsd) * 1_000_000n;
     const sellProbe = 50_000_000_000_000_000n;
-    const buySpots = await pool(VENUES, 3, (venue) => quoteRetry(client, venue, USDC, WETH, probeIn, block));
-    const sellSpots = await pool(VENUES, 3, (venue) => quoteRetry(client, venue, WETH, USDC, sellProbe, block));
+    const spots = await quoteMany(client, [
+      ...VENUES.map((venue) => ({ venue, tokenIn: USDC, tokenOut: WETH, amountIn: probeIn })),
+      ...VENUES.map((venue) => ({ venue, tokenIn: WETH, tokenOut: USDC, amountIn: sellProbe })),
+    ], block);
+    const buySpots = spots.slice(0, VENUES.length);
+    const sellSpots = spots.slice(VENUES.length);
 
     const uniIndex = VENUES.findIndex((venue) => venue.id === "uni-500");
     const priceOut = buySpots[uniIndex] ?? buySpots.find((out) => out && out > 0n) ?? null;
@@ -652,7 +860,14 @@ async function scanBody(
     const aaveCap = (aaveRaw * 90n) / 100n;
     const premiumBps = BigInt(premium);
 
-    const quoted = await pool(jobs, 3, async (job) => {
+    const legs = await quoteRoundTrips(
+      client,
+      jobs.map((job) => ({ buy: job.buy, sell: job.sell, amount: BigInt(job.size) * 1_000_000n, mid: WETH })),
+      block,
+    );
+    const quoted = jobs.map((job, index) => {
+      const leg = legs[index];
+      if (!leg) return null;
       const amount = BigInt(job.size) * 1_000_000n;
       let flashSource: "balancer" | "aave";
       let flashFee: bigint;
@@ -665,10 +880,8 @@ async function scanBody(
       } else {
         return null;
       }
-      const wethOut = await quoteRetry(client, job.buy, USDC, WETH, amount, block);
-      if (!wethOut) return null;
-      const usdcBack = await quoteRetry(client, job.sell, WETH, USDC, wethOut, block);
-      if (!usdcBack) return null;
+      const wethOut = leg.mid;
+      const usdcBack = leg.back;
       const netToken = usdcBack - amount - flashFee;
       const netUsd = Number(netToken) / 1e6 - gasUsd;
       const keep = netToken > 0n ? (netToken * 90n) / 100n : 0n;
@@ -702,7 +915,6 @@ async function scanBody(
     const wethRoutes = quoted
       .filter((row): row is Opportunity => row != null && row.netUsd > -25);
     const altVenues = VENUES.filter((venue) => ALT_VENUE_IDS.has(venue.id));
-    const altSizes = sizes.filter((size) => size <= 500);
     const extra = (
       await Promise.all(
         ALT_MARKETS.map((market) =>
@@ -710,7 +922,7 @@ async function scanBody(
             client,
             market,
             altVenues,
-            altSizes.length > 0 ? altSizes : [100],
+            sizes,
             probeIn,
             gasUsd,
             balCap,
@@ -872,8 +1084,9 @@ export async function runBroadcast(raw: string): Promise<{ hash: string }> {
 export async function runReceipt(hash: string): Promise<ReceiptResult> {
   const txHash = asHex(hash, "hash");
   if (txHash.length !== 66) throw new Error("bad transaction hash");
-  for (const url of RPCS) {
-    const client = makeClient(url);
+  for (let n = 0; n < RPCS.length; n += 1) {
+    const url = RPCS[(sticky + n) % RPCS.length]!;
+    const client = clientFor(url);
     try {
       const receipt = await client.getTransactionReceipt({ hash: txHash });
       return {

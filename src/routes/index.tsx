@@ -118,7 +118,7 @@ function Home() {
   const [executor, setExecutor] = useState(EXECUTOR);
   const [minProfit, setMinProfit] = useState("0.01");
   const [maxSize, setMaxSize] = useState("5000");
-  const [intervalSec, setIntervalSec] = useState(8);
+  const [intervalSec, setIntervalSec] = useState(2);
   const [armed, setArmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [logs, setLogs] = useState<LogRow[]>([]);
@@ -131,7 +131,7 @@ function Home() {
   const armedRef = useRef(false);
   const busyRef = useRef(false);
   const scanLock = useRef(false);
-  const intervalRef = useRef(8000);
+  const intervalRef = useRef(2000);
   const logId = useRef(1);
   const cool = useRef<Map<string, number>>(new Map());
 
@@ -171,7 +171,12 @@ function Home() {
         maxRef.current = Math.min(100000, Math.max(25, Math.floor(Number(savedMax) || 5000)));
         setMaxSize(savedMax);
       }
-      if (savedInterval) setIntervalSec(Number(savedInterval) || 8);
+      if (savedInterval) {
+        const next = Number(savedInterval);
+        const seconds = !Number.isFinite(next) || next === 8 ? 2 : next;
+        setIntervalSec(seconds);
+        if (seconds !== next) localStorage.setItem(STORE.interval, String(seconds));
+      }
     } catch {
       /* private mode */
     }
@@ -215,21 +220,24 @@ function Home() {
           } else {
             const best = result.opportunities[0];
             const floor = minRef.current;
+            const chosen = result.opportunities
+              .filter(
+                (row) =>
+                  clears(row, floor) && (cool.current.get(`${row.buyId}:${row.sellId}`) ?? 0) < Date.now(),
+              )
+              .sort((a, b) => b.netUsd - a.netUsd || b.sizeUsd - a.sizeUsd)[0];
             const net = best ? money(best.netUsd, 4) : "no route";
             const loss = best != null && best.netUsd > floor && BigInt(best.netToken) <= 0n;
-            const hit =
-              best != null &&
-              clears(best, floor) &&
-              (cool.current.get(`${best.buyId}:${best.sellId}`) ?? 0) < Date.now();
+            const hit = chosen != null;
             const note = !armedRef.current
               ? "disarmed"
               : hit
-                ? "sending"
+                ? `sending ${money(chosen.netUsd, 4)} on $${chosen.sizeUsd.toLocaleString("en-US")}`
                 : loss
                   ? `above ${money(floor, 2)} · quote is a loss, flash cannot be repaid`
                   : `below ${money(floor, 2)}, no send`;
             push(`${armedRef.current ? "Watching" : "Scan"} block ${result.block} · best ${net} · ${note}`);
-            if (hit && armedRef.current && !busyRef.current) void runTrade(best);
+            if (hit && armedRef.current && !busyRef.current) void runTrade(chosen);
           }
         } catch (error) {
           if (!dead) setScanError(error instanceof Error ? error.message : "Scan failed");
@@ -307,12 +315,13 @@ function Home() {
         push(`Edge gone on requote. Now ${money(match.netUsd, 4)}. Nothing sent.`);
         return;
       }
-      const quoted = BigInt(match.netToken);
-      const keep = quoted > 0n ? (quoted * 90n) / 100n : 0n;
       const floor = floorFor(match, minRef.current);
-      const minProfit = keep > floor ? keep : floor;
+      const repay = BigInt(match.amountIn) + BigInt(match.flashFee) + floor;
+      const hops = match.hops.map((hop, index) =>
+        index === match.hops.length - 1 ? { ...hop, amountOutMin: repay.toString() } : hop,
+      );
       const deadline = BigInt(Math.floor(Date.now() / 1000) + 60);
-      const data = fireCalldata(match.flashSource, BigInt(match.amountIn), minProfit, deadline, match.hops);
+      const data = fireCalldata(match.flashSource, BigInt(match.amountIn), floor, deadline, hops);
       const receipt = await send(
         getAddress(exec),
         data,
@@ -403,7 +412,7 @@ function Home() {
           <p className="font-mono text-xs tracking-widest text-primary">BASE · 8453</p>
           <h1 className="text-2xl font-semibold leading-tight">Flashline</h1>
           <p className="mt-1 max-w-md text-sm leading-normal text-muted">
-            Live flash-loan operator for WETH, cbBTC, AERO, and VIRTUAL against USDC. Quotes are on-chain. Armed mode broadcasts real transactions.
+            Live flash-loan operator for WETH, cbBTC, AERO, VIRTUAL, BRETT, AIXBT, VVV, DEGEN, TOSHI, cbXRP, SOL, REI, and DRB against USDC. Quotes are on-chain. Armed mode broadcasts real transactions.
             Nothing is paper-traded.
           </p>
         </div>
@@ -523,7 +532,8 @@ function Home() {
           <h2 className="text-sm font-semibold">Executor contract</h2>
         </div>
         <p className="mb-3 text-sm leading-normal text-muted">
-          Borrows from Balancer (0 fee, about {scan ? money(scan.balancerUsdc, 0) : "…"} USDC available) or Aave (
+          Sends the route with the highest profit above your floor. Borrow stays inside 95% of Balancer (0 fee, about{" "}
+          {scan ? money(scan.balancerUsdc, 0) : "…"} USDC). Aave is only a backup (
           {scan ? `${scan.premiumBps} bps` : "…"}, about {scan ? money(scan.aaveUsdc, 0) : "…"}). Repays in the same
           transaction and reverts if profit is under your floor. Only your wallet can call it.
         </p>
@@ -614,6 +624,7 @@ function Home() {
               }}
               className="min-h-11 w-full rounded-lg border border-border bg-surface-2 px-3 text-sm text-fg"
             >
+              <option value={2}>2 seconds</option>
               <option value={5}>5 seconds</option>
               <option value={8}>8 seconds</option>
               <option value={12}>12 seconds</option>
