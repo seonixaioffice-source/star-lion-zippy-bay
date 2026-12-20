@@ -316,10 +316,7 @@ function Home() {
         return;
       }
       const floor = floorFor(match, minRef.current);
-      const repay = BigInt(match.amountIn) + BigInt(match.flashFee) + floor;
-      const hops = match.hops.map((hop, index) =>
-        index === match.hops.length - 1 ? { ...hop, amountOutMin: repay.toString() } : hop,
-      );
+      const hops = match.hops.map((hop) => ({ ...hop, amountOutMin: "0" }));
       const deadline = BigInt(Math.floor(Date.now() / 1000) + 60);
       const data = fireCalldata(match.flashSource, BigInt(match.amountIn), floor, deadline, hops);
       const receipt = await send(

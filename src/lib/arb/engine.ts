@@ -32,9 +32,10 @@ import {
 import type { HopJson, Opportunity, PrepareResult, ReceiptResult, RequoteResult, ScanResult } from "./types";
 
 const RPCS = [
-  "https://base.gateway.tenderly.co",
-  "https://mainnet.base.org",
   "https://base-rpc.publicnode.com",
+  "https://mainnet.base.org",
+  "https://base.gateway.tenderly.co",
+  "https://base.drpc.org",
 ];
 
 type VenueKind = 1 | 2 | 3 | 4 | 5;
@@ -187,16 +188,18 @@ function clientFor(url: string): Client {
 
 function errText(error: unknown): string {
   if (error && typeof error === "object") {
-    const row = error as { shortMessage?: string; message?: string; status?: number; url?: string };
+    const row = error as { shortMessage?: string; message?: string; status?: number; url?: string; cause?: { url?: string; status?: number } };
+    const url = row.url || row.cause?.url;
+    const status = row.status || row.cause?.status;
     let host = "";
-    if (row.url) {
+    if (url) {
       try {
-        host = new URL(row.url).host;
+        host = new URL(url).host;
       } catch {
         host = "";
       }
     }
-    const where = `${row.status ? ` ${row.status}` : ""}${host ? ` ${host}` : ""}`;
+    const where = `${status ? ` ${status}` : ""}${host ? ` ${host}` : ""}`;
     const msg = row.shortMessage || row.message || "chain call failed";
     if (msg.includes("<!DOCTYPE") || msg.length > 240 || msg === "HTTP request failed.") {
       return `RPC request failed${where}`.trim();
@@ -916,9 +919,9 @@ async function scanBody(
       .filter((row): row is Opportunity => row != null && row.netUsd > -25);
     const altVenues = VENUES.filter((venue) => ALT_VENUE_IDS.has(venue.id));
     const extra = (
-      await Promise.all(
-        ALT_MARKETS.map((market) =>
-          crossMarket(
+      await pool(ALT_MARKETS, 2, async (market) => {
+        try {
+          return await crossMarket(
             client,
             market,
             altVenues,
@@ -929,9 +932,12 @@ async function scanBody(
             aaveCap,
             premiumBps,
             block,
-          ),
-        ),
-      )
+          );
+        } catch (error) {
+          if (isTransport(error)) return [];
+          throw error;
+        }
+      })
     ).flat();
     const opportunities = pickByPair([...wethRoutes, ...extra]);
 
@@ -989,7 +995,7 @@ export async function runRequote(seed: Opportunity): Promise<RequoteResult> {
   }
   try {
     return await withClient(async (client) => {
-      const blockNumber = seed.block ? BigInt(seed.block) : await client.getBlockNumber();
+      const blockNumber = await client.getBlockNumber();
       const midOut = await quoteRetry(
         client,
         buy,
